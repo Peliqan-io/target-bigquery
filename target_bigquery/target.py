@@ -348,6 +348,12 @@ class TargetBigQuery(Target):
                 " disables mid-run checkpoints (only end-of-pipe finalizes)."
             ),
         ),
+        th.Property(
+            "disable_execute_sql",
+            th.BooleanType,
+            default=False,
+            description="Refuse EXECUTE_SQL messages meant for bigquery (the run fails on one).",
+        ),
     ).to_dict()
 
     def __init__(self, *args, **kwargs) -> None:
@@ -576,7 +582,39 @@ class TargetBigQuery(Target):
             record = message_dict.get("record", {})
             self._delete_buffer.setdefault(stream, []).append(record)
             return
+        if message_dict.get("type") == "EXECUTE_SQL":
+            self._execute_sql(message_dict)
+            return
         super()._process_unknown_message(message_dict)
+
+    def _execute_sql(self, message_dict: dict) -> None:
+        """EXECUTE_SQL: {"type": "EXECUTE_SQL", "target": "bigquery" | [...], "sql": "..."}.
+
+        Runs only when "bigquery" is `target` (or in it). Everything received
+        before it is written first: drain_all() drains every sink, joins the
+        workers, applies buffered deletes, MERGEs upsert sinks into their tables
+        and emits the state. Versioned (overwrite) streams stay in staging until
+        their ACTIVATE_VERSION. The next message is read only after the query
+        job finished; a failing job fails the run."""
+        targets = message_dict.get("target")
+        if isinstance(targets, str):
+            targets = [targets]
+        if not isinstance(targets, list) or not targets:
+            raise ValueError(f"`target` is required in EXECUTE_SQL (a target type or a list): {message_dict}")
+        if "bigquery" not in targets:
+            self.logger.info("EXECUTE_SQL for %s skipped: not meant for bigquery", ", ".join(map(str, targets)))
+            return
+        sql = message_dict.get("sql")
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError(f"`sql` is required in EXECUTE_SQL: {message_dict}")
+        if self.config.get("disable_execute_sql"):
+            raise ValueError("EXECUTE_SQL refused: disable_execute_sql is set in the target config")
+
+        self.drain_all(is_endofpipe=False)
+        client = bigquery_client_factory(self._credentials)
+        job = client.query(sql, location=self.config.get("location"))
+        job.result()
+        self.logger.info("EXECUTE_SQL done (%s row(s)): %s", job.num_dml_affected_rows, sql)
 
     def _process_record_message(self, message_dict: dict) -> None:
         """Process a RECORD message, then tally it toward the checkpoint window."""
