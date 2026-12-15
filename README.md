@@ -241,3 +241,16 @@ meltano elt tap-carbon-intensity target-bigquery
 
 See the [dev guide](https://sdk.meltano.com/en/latest/dev_guide.html) for more instructions on how to use the Meltano SDK to
 develop your own Singer taps and targets.
+
+## EXECUTE_SQL
+
+A tap can ask the target to run SQL with a Peliqan Singer message:
+
+```json
+{"type": "EXECUTE_SQL", "target": "bigquery", "sql": "DELETE FROM `my_dataset.orders` WHERE status = 'void'"}
+```
+
+- `target` is a target type or a list of them. target-bigquery runs the SQL only if `bigquery` is listed; otherwise it logs that it skipped it.
+- Before running it, the target writes everything it received before the message: it drains every sink, applies buffered deletes, MERGEs upsert streams into their tables and emits the state. Versioned (overwrite) streams stay in staging until their ACTIVATE_VERSION, and the `gcs_stage` and `streaming_insert` methods load only at the end of the run.
+- The query runs in the configured `location`. The next message is read only after the job finished. A failing job fails the run.
+- `disable_execute_sql: true` refuses the message (the run fails).
