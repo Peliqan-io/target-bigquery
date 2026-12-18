@@ -256,5 +256,5 @@ A tap can ask the target to run SQL with a Peliqan Singer message:
 - If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
 - The SQL text is not logged, and errors show only its length, the error type and the database's error code, because the SQL can carry data.
 - Unqualified table names resolve to the configured `project.dataset`; the job runs in the configured `location`.
-- Needs method `batch_job` or `storage_write_api`, and no FULL_TABLE (overwrite) stream with rows in the run so far. Only then are all rows sent before the message merged into their tables before the SQL runs, so the message is refused otherwise.
+- Needs method `batch_job` (the default) or `storage_write_api`, and no stream in overwrite mode (config `overwrite`) with rows in the run so far. Only then are all rows sent before the message merged into their tables before the SQL runs, so the message is refused otherwise. FULL_TABLE (versioned) streams are fine: their rows stay in staging until that stream's ACTIVATE_VERSION.
 - The state covering those rows is emitted only after the SQL succeeded.

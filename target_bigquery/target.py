@@ -592,7 +592,7 @@ class TargetBigQuery(Target):
 
         Runs only when "bigquery" is `target` (or in it, case-insensitive) and the config
         sets enable_execute_sql. Needs method batch_job or storage_write_api and no
-        active overwrite (versioned) stream: only then does drain_all() MERGE every
+        active overwrite stream (config `overwrite`): only then does drain_all() MERGE every
         upsert stream into its table, so the SQL sees all rows sent before it. Otherwise
         the message is refused, because rows would still be in staging (or in GCS) and
         the STATE sent afterwards would cover rows that were never loaded. The STATE is
@@ -617,8 +617,8 @@ class TargetBigQuery(Target):
             )
         if any(getattr(sink, "overwrite_target", None) is not None for sink in self._sinks_active.values()):
             raise ValueError(
-                "EXECUTE_SQL refused: a FULL_TABLE (overwrite) stream is active in this run, so rows of"
-                " the other streams cannot be merged before the SQL"
+                "EXECUTE_SQL refused: an overwrite stream (config `overwrite`) is active in this run, so"
+                " rows of the other streams cannot be merged before the SQL"
             )
 
         # Write everything received before the message, but hold its STATE back until
