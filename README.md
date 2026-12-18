@@ -247,12 +247,14 @@ develop your own Singer taps and targets.
 A tap can ask the target to run SQL with a Peliqan Singer message:
 
 ```json
-{"type": "EXECUTE_SQL", "target": "bigquery", "sql": "DELETE FROM `my_dataset.orders` WHERE status = 'void'"}
+{"type": "EXECUTE_SQL", "target": "bigquery", "sql": "DELETE FROM orders WHERE status = 'void'"}
 ```
 
-- `target` is a target type or a list of them. target-bigquery runs the SQL only if `bigquery` is listed; otherwise it logs that it skipped it.
-- Before running it, the target writes everything it received before the message: it drains every sink, applies buffered deletes, MERGEs upsert streams into their tables and emits the state. Versioned (overwrite) streams stay in staging until their ACTIVATE_VERSION, and the `gcs_stage` and `streaming_insert` methods load only at the end of the run.
-- The query runs in the configured `location`, with `project.dataset` as default dataset for unqualified table names. A failing job fails the run.
-- The SQL runs after everything received before the message was written. The state covering those records is emitted only after the SQL succeeded, so a failing SQL never leaves a bookmark past it. If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
-- The SQL text is not logged, and errors name only its length and the error type, because the SQL can carry data.
-- `disable_execute_sql: true` refuses the message (the run fails).
+- `target` is a target type or a list of them, matched case-insensitively. A message for another target is skipped with a warning.
+- **Off by default.** The target runs the SQL only when its config sets `enable_execute_sql: true`; otherwise a message meant for it fails the run. Turn it on only for connections whose connector scripts you trust: the SQL runs with the target's own login.
+- The SQL runs after everything received before the message was written, and the next message is read only after it finished. A failing statement fails the run.
+- If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
+- The SQL text is not logged, and errors show only its length, the error type and the database's error code, because the SQL can carry data.
+- Unqualified table names resolve to the configured `project.dataset`; the job runs in the configured `location`.
+- Needs method `batch_job` or `storage_write_api`, and no FULL_TABLE (overwrite) stream with rows in the run so far. Only then are all rows sent before the message merged into their tables before the SQL runs, so the message is refused otherwise.
+- The state covering those rows is emitted only after the SQL succeeded.

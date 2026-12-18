@@ -349,10 +349,10 @@ class TargetBigQuery(Target):
             ),
         ),
         th.Property(
-            "disable_execute_sql",
+            "enable_execute_sql",
             th.BooleanType,
             default=False,
-            description="Refuse EXECUTE_SQL messages meant for bigquery (the run fails on one).",
+            description="Run EXECUTE_SQL messages meant for bigquery. Off: the run fails on one.",
         ),
     ).to_dict()
 
@@ -590,28 +590,39 @@ class TargetBigQuery(Target):
     def _execute_sql(self, message_dict: dict) -> None:
         """EXECUTE_SQL: {"type": "EXECUTE_SQL", "target": "bigquery" | [...], "sql": "..."}.
 
-        Runs only when "bigquery" is `target` (or in it). Everything received
-        before it is written first: drain_all() drains every sink, joins the
-        workers, applies buffered deletes, MERGEs upsert sinks into their tables
-        and emits the state. Versioned (overwrite) streams stay in staging until
-        their ACTIVATE_VERSION. The next message is read only after the query
-        job finished; a failing job fails the run."""
+        Runs only when "bigquery" is `target` (or in it, case-insensitive) and the config
+        sets enable_execute_sql. Needs method batch_job or storage_write_api and no
+        active overwrite (versioned) stream: only then does drain_all() MERGE every
+        upsert stream into its table, so the SQL sees all rows sent before it. Otherwise
+        the message is refused, because rows would still be in staging (or in GCS) and
+        the STATE sent afterwards would cover rows that were never loaded. The STATE is
+        held until the SQL finished; a failing job fails the run."""
         targets = message_dict.get("target")
         if isinstance(targets, str):
             targets = [targets]
-        if not isinstance(targets, list) or not targets:
+        if not isinstance(targets, list) or not targets or not all(isinstance(t, str) for t in targets):
             raise ValueError("`target` is required in EXECUTE_SQL (a target type or a list)")
-        if "bigquery" not in targets:
-            self.logger.info("EXECUTE_SQL for %s skipped: not meant for bigquery", ", ".join(map(str, targets)))
+        if "bigquery" not in [t.strip().lower() for t in targets]:
+            self.logger.warning("EXECUTE_SQL for %s skipped: not meant for bigquery", ", ".join(targets))
             return
         sql = message_dict.get("sql")
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("`sql` is required in EXECUTE_SQL")
-        if self.config.get("disable_execute_sql"):
-            raise ValueError("EXECUTE_SQL refused: disable_execute_sql is set in the target config")
+        if not self.config.get("enable_execute_sql"):
+            raise ValueError("EXECUTE_SQL refused: enable_execute_sql is not set in the target config")
+        if not self._method_supports_checkpoint():
+            raise ValueError(
+                f"EXECUTE_SQL refused: method {self.config.get('method')} loads rows only at the end of"
+                " the run; use batch_job or storage_write_api"
+            )
+        if any(getattr(sink, "overwrite_target", None) is not None for sink in self._sinks_active.values()):
+            raise ValueError(
+                "EXECUTE_SQL refused: a FULL_TABLE (overwrite) stream is active in this run, so rows of"
+                " the other streams cannot be merged before the SQL"
+            )
 
         # Write everything received before the message, but hold its STATE back until
-        # the SQL finished: a failing SQL must not leave a bookmark past it.
+        # the SQL finished.
         self._hold_state, self._held_state = True, None
         try:
             self.drain_all(is_endofpipe=False)
@@ -626,9 +637,14 @@ class TargetBigQuery(Target):
             job = client.query(sql, job_config=job_config, location=self.config.get("location"))
             job.result()
         except Exception as ex:
-            # The SQL itself is not logged: it can carry data
-            raise RuntimeError(f"EXECUTE_SQL failed ({len(sql)} chars): {type(ex).__name__}") from None
-        self.logger.info("EXECUTE_SQL done (%s row(s), %s chars)", job.num_dml_affected_rows, len(sql))
+            # The SQL itself is not logged: it can carry data. The error reason says what failed.
+            reason = ((getattr(ex, "errors", None) or [{}])[0] or {}).get("reason")
+            raise RuntimeError(
+                f"EXECUTE_SQL failed ({len(sql)} chars): {type(ex).__name__}"
+                + (f" (reason {reason})" if reason else "")
+            ) from None
+        rows = job.num_dml_affected_rows
+        self.logger.info("EXECUTE_SQL done (%s%s chars)", f"{rows} row(s), " if rows is not None else "", len(sql))
         if self._held_state is not None:
             super()._write_state_message(self._held_state)
             self._held_state = None
