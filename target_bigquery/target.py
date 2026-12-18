@@ -600,21 +600,48 @@ class TargetBigQuery(Target):
         if isinstance(targets, str):
             targets = [targets]
         if not isinstance(targets, list) or not targets:
-            raise ValueError(f"`target` is required in EXECUTE_SQL (a target type or a list): {message_dict}")
+            raise ValueError("`target` is required in EXECUTE_SQL (a target type or a list)")
         if "bigquery" not in targets:
             self.logger.info("EXECUTE_SQL for %s skipped: not meant for bigquery", ", ".join(map(str, targets)))
             return
         sql = message_dict.get("sql")
         if not isinstance(sql, str) or not sql.strip():
-            raise ValueError(f"`sql` is required in EXECUTE_SQL: {message_dict}")
+            raise ValueError("`sql` is required in EXECUTE_SQL")
         if self.config.get("disable_execute_sql"):
             raise ValueError("EXECUTE_SQL refused: disable_execute_sql is set in the target config")
 
-        self.drain_all(is_endofpipe=False)
+        # Write everything received before the message, but hold its STATE back until
+        # the SQL finished: a failing SQL must not leave a bookmark past it.
+        self._hold_state, self._held_state = True, None
+        try:
+            self.drain_all(is_endofpipe=False)
+        finally:
+            self._hold_state = False
         client = bigquery_client_factory(self._credentials)
-        job = client.query(sql, location=self.config.get("location"))
-        job.result()
-        self.logger.info("EXECUTE_SQL done (%s row(s)): %s", job.num_dml_affected_rows, sql)
+        # Unqualified table names resolve to the configured dataset
+        job_config = bigquery.QueryJobConfig(
+            default_dataset=f"{self.config['project']}.{self.config['dataset']}"
+        )
+        try:
+            job = client.query(sql, job_config=job_config, location=self.config.get("location"))
+            job.result()
+        except Exception as ex:
+            # The SQL itself is not logged: it can carry data
+            raise RuntimeError(f"EXECUTE_SQL failed ({len(sql)} chars): {type(ex).__name__}") from None
+        self.logger.info("EXECUTE_SQL done (%s row(s), %s chars)", job.num_dml_affected_rows, len(sql))
+        if self._held_state is not None:
+            super()._write_state_message(self._held_state)
+            self._held_state = None
+
+    _hold_state = False
+    _held_state = None
+
+    def _write_state_message(self, state: dict) -> None:
+        """While an EXECUTE_SQL drains (see _execute_sql), keep the STATE until its SQL ran."""
+        if self._hold_state:
+            self._held_state = state
+            return
+        super()._write_state_message(state)
 
     def _process_record_message(self, message_dict: dict) -> None:
         """Process a RECORD message, then tally it toward the checkpoint window."""

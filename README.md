@@ -252,5 +252,7 @@ A tap can ask the target to run SQL with a Peliqan Singer message:
 
 - `target` is a target type or a list of them. target-bigquery runs the SQL only if `bigquery` is listed; otherwise it logs that it skipped it.
 - Before running it, the target writes everything it received before the message: it drains every sink, applies buffered deletes, MERGEs upsert streams into their tables and emits the state. Versioned (overwrite) streams stay in staging until their ACTIVATE_VERSION, and the `gcs_stage` and `streaming_insert` methods load only at the end of the run.
-- The query runs in the configured `location`. The next message is read only after the job finished. A failing job fails the run.
+- The query runs in the configured `location`, with `project.dataset` as default dataset for unqualified table names. A failing job fails the run.
+- The SQL runs after everything received before the message was written. The state covering those records is emitted only after the SQL succeeded, so a failing SQL never leaves a bookmark past it. If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
+- The SQL text is not logged, and errors name only its length and the error type, because the SQL can carry data.
 - `disable_execute_sql: true` refuses the message (the run fails).
